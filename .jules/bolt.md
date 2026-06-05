@@ -1,0 +1,3 @@
+## 2025-05-15 - JSON Reception Performance & Connection Latency
+**Learning:** For TCP socket-based JSON communication, accumulating chunks in a `list` and joining them before parsing causes O(N²) parsing overhead as the payload grows. Using `bytearray` and only attempting `json.loads` when the buffer ends with a JSON delimiter ('}' or ']') significantly reduces CPU usage and latency. Additionally, proactive pings on every tool call in a persistent connection architecture introduce unnecessary RTT latency.
+**Action:** Always use the `bytearray` delimiter-check pattern for buffered JSON reception. Limit status pings to connection initialization or re-establishment.
