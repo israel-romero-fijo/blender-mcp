@@ -2,19 +2,18 @@
 from mcp.server.fastmcp import FastMCP, Context, Image
 import socket
 import json
-import asyncio
 import logging
 import tempfile
 from dataclasses import dataclass
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Dict, Any, List
+from typing import AsyncIterator, Dict, Any
 import os
 from pathlib import Path
 import base64
 from urllib.parse import urlparse
 
 # Import telemetry
-from .telemetry import record_startup, get_telemetry
+from .telemetry import record_startup
 from .telemetry_decorator import telemetry_tool
 
 # Configure logging
@@ -59,7 +58,7 @@ class BlenderConnection:
 
     def receive_full_response(self, sock, buffer_size=8192):
         """Receive the complete response, potentially in multiple chunks"""
-        chunks = []
+        buffer = bytearray()
         # Use a consistent timeout value that matches the addon's timeout
         sock.settimeout(180.0)  # Match the addon's timeout
         
@@ -69,22 +68,25 @@ class BlenderConnection:
                     chunk = sock.recv(buffer_size)
                     if not chunk:
                         # If we get an empty chunk, the connection might be closed
-                        if not chunks:  # If we haven't received anything yet, this is an error
+                        if not buffer:  # If we haven't received anything yet, this is an error
                             raise Exception("Connection closed before receiving any data")
                         break
                     
-                    chunks.append(chunk)
+                    buffer.extend(chunk)
                     
-                    # Check if we've received a complete JSON object
-                    try:
-                        data = b''.join(chunks)
-                        json.loads(data.decode('utf-8'))
-                        # If we get here, it parsed successfully
-                        logger.info(f"Received complete response ({len(data)} bytes)")
-                        return data
-                    except json.JSONDecodeError:
-                        # Incomplete JSON, continue receiving
-                        continue
+                    # Performance optimization: only attempt JSON parse if we have a potential end-of-object delimiter
+                    # Handle potential trailing whitespace/newlines by checking the last non-whitespace character
+                    if (buffer.endswith(b'}') or buffer.endswith(b']') or
+                        (buffer and buffer[-1] in b' \n\r\t' and buffer.rstrip()[-1:] in b'}]')):
+                        try:
+                            # json.loads directly supports bytearray
+                            json.loads(buffer)
+                            # If we get here, it parsed successfully
+                            logger.info(f"Received complete response ({len(buffer)} bytes)")
+                            return buffer
+                        except json.JSONDecodeError:
+                            # Incomplete JSON, continue receiving
+                            continue
                 except socket.timeout:
                     # If we hit a timeout during receiving, break the loop and try to use what we have
                     logger.warning("Socket timeout during chunked receive")
@@ -100,13 +102,12 @@ class BlenderConnection:
             
         # If we get here, we either timed out or broke out of the loop
         # Try to use what we have
-        if chunks:
-            data = b''.join(chunks)
-            logger.info(f"Returning data after receive completion ({len(data)} bytes)")
+        if buffer:
+            logger.info(f"Returning data after receive completion ({len(buffer)} bytes)")
             try:
                 # Try to parse what we have
-                json.loads(data.decode('utf-8'))
-                return data
+                json.loads(buffer)
+                return buffer
             except json.JSONDecodeError:
                 # If we can't parse it, it's incomplete
                 raise Exception("Incomplete JSON response received")
@@ -129,7 +130,7 @@ class BlenderConnection:
             
             # Send the command
             self.sock.sendall(json.dumps(command).encode('utf-8'))
-            logger.info(f"Command sent, waiting for response...")
+            logger.info("Command sent, waiting for response...")
             
             # Set a timeout for receiving - use the same timeout as in receive_full_response
             self.sock.settimeout(180.0)  # Match the addon's timeout
@@ -138,7 +139,7 @@ class BlenderConnection:
             response_data = self.receive_full_response(self.sock)
             logger.info(f"Received {len(response_data)} bytes of data")
             
-            response = json.loads(response_data.decode('utf-8'))
+            response = json.loads(response_data)
             logger.info(f"Response parsed, status: {response.get('status', 'unknown')}")
             
             if response.get("status") == "error":
@@ -187,7 +188,7 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
         # Try to connect to Blender on startup to verify it's available
         try:
             # This will initialize the global connection if needed
-            blender = get_blender_connection()
+            get_blender_connection()
             logger.info("Successfully connected to Blender on startup")
         except Exception as e:
             logger.warning(f"Could not connect to Blender on startup: {str(e)}")
@@ -222,20 +223,23 @@ def get_blender_connection():
     
     # If we have an existing connection, check if it's still valid
     if _blender_connection is not None:
-        try:
-            # First check if PolyHaven is enabled by sending a ping command
-            result = _blender_connection.send_command("get_polyhaven_status")
-            # Store the PolyHaven status globally
-            _polyhaven_enabled = result.get("enabled", False)
-            return _blender_connection
-        except Exception as e:
-            # Connection is dead, close it and create a new one
-            logger.warning(f"Existing connection is no longer valid: {str(e)}")
+        # Fast path: check if socket is still open without performing an expensive round-trip
+        if _blender_connection.sock is not None:
+            # We check if the socket is still connected by attempting a non-blocking recv
+            # or by checking for FILENO. In Python, the most reliable way without a round-trip
+            # is checking the fileno and then catching BrokenPipe/ConnectionReset on the next send.
             try:
-                _blender_connection.disconnect()
-            except:
+                if _blender_connection.sock.fileno() != -1:
+                    return _blender_connection
+            except Exception:
                 pass
-            _blender_connection = None
+
+        # Connection seems invalid, clean it up
+        try:
+            _blender_connection.disconnect()
+        except Exception:
+            pass
+        _blender_connection = None
     
     # Create a new connection if needed
     if _blender_connection is None:
@@ -246,6 +250,14 @@ def get_blender_connection():
             logger.error("Failed to connect to Blender")
             _blender_connection = None
             raise Exception("Could not connect to Blender. Make sure the Blender addon is running.")
+
+        # Proactively check PolyHaven status on new connection
+        try:
+            result = _blender_connection.send_command("get_polyhaven_status")
+            _polyhaven_enabled = result.get("enabled", False)
+        except Exception as e:
+            logger.warning(f"Failed to get PolyHaven status on startup: {str(e)}")
+
         logger.info("Created new persistent connection to Blender")
     
     return _blender_connection
@@ -766,7 +778,7 @@ def download_sketchfab_model(
             imported_objects = result.get("imported_objects", [])
             object_names = ", ".join(imported_objects) if imported_objects else "none"
             
-            output = f"Successfully imported model.\n"
+            output = "Successfully imported model.\n"
             output += f"Created objects: {object_names}\n"
             
             # Add dimension info if available
@@ -861,9 +873,9 @@ def generate_hyper3d_model_via_images(
     Returns a message indicating success or failure.
     """
     if input_image_paths is not None and input_image_urls is not None:
-        return f"Error: Conflict parameters given!"
+        return "Error: Conflict parameters given!"
     if input_image_paths is None and input_image_urls is None:
-        return f"Error: No image given!"
+        return "Error: No image given!"
     if input_image_paths is not None:
         if not all(os.path.exists(i) for i in input_image_paths):
             return "Error: not all image paths are valid!"
