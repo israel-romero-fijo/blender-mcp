@@ -127,7 +127,9 @@ class BlenderMCPServer:
         """Handle connected client"""
         print("Client handler started")
         client.settimeout(None)  # No timeout
-        buffer = b''
+        # BOLT OPTIMIZATION: Use bytearray for efficient buffering and avoid O(N^2) concatenation.
+        # We also check for JSON delimiters ('}' or ']') before attempting to parse, reducing CPU overhead.
+        buffer = bytearray()
 
         try:
             while self.running:
@@ -138,39 +140,41 @@ class BlenderMCPServer:
                         print("Client disconnected")
                         break
 
-                    buffer += data
-                    try:
-                        # Try to parse command
-                        command = json.loads(buffer.decode('utf-8'))
-                        buffer = b''
+                    buffer.extend(data)
+                    # Check the last non-whitespace character for JSON delimiters
+                    if buffer.rstrip()[-1:] in b'}]':
+                        try:
+                            # json.loads() accepts bytearray directly
+                            command = json.loads(buffer)
+                            buffer.clear()
 
-                        # Execute command in Blender's main thread
-                        def execute_wrapper():
-                            try:
-                                response = self.execute_command(command)
-                                response_json = json.dumps(response)
+                            # Execute command in Blender's main thread
+                            def execute_wrapper():
                                 try:
-                                    client.sendall(response_json.encode('utf-8'))
-                                except:
-                                    print("Failed to send response - client disconnected")
-                            except Exception as e:
-                                print(f"Error executing command: {str(e)}")
-                                traceback.print_exc()
-                                try:
-                                    error_response = {
-                                        "status": "error",
-                                        "message": str(e)
-                                    }
-                                    client.sendall(json.dumps(error_response).encode('utf-8'))
-                                except:
-                                    pass
-                            return None
+                                    response = self.execute_command(command)
+                                    response_json = json.dumps(response)
+                                    try:
+                                        client.sendall(response_json.encode('utf-8'))
+                                    except:
+                                        print("Failed to send response - client disconnected")
+                                except Exception as e:
+                                    print(f"Error executing command: {str(e)}")
+                                    traceback.print_exc()
+                                    try:
+                                        error_response = {
+                                            "status": "error",
+                                            "message": str(e)
+                                        }
+                                        client.sendall(json.dumps(error_response).encode('utf-8'))
+                                    except:
+                                        pass
+                                return None
 
-                        # Schedule execution in main thread
-                        bpy.app.timers.register(execute_wrapper, first_interval=0.0)
-                    except json.JSONDecodeError:
-                        # Incomplete data, wait for more
-                        pass
+                            # Schedule execution in main thread
+                            bpy.app.timers.register(execute_wrapper, first_interval=0.0)
+                        except json.JSONDecodeError:
+                            # Incomplete data, wait for more
+                            pass
                 except Exception as e:
                     print(f"Error receiving data: {str(e)}")
                     break

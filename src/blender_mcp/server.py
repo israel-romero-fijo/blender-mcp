@@ -59,32 +59,36 @@ class BlenderConnection:
 
     def receive_full_response(self, sock, buffer_size=8192):
         """Receive the complete response, potentially in multiple chunks"""
-        chunks = []
+        # BOLT OPTIMIZATION: Use bytearray for efficient buffering and avoid O(N^2) concatenation.
+        # We also check for JSON delimiters ('}' or ']') before attempting to parse, reducing CPU overhead.
+        buffer = bytearray()
         # Use a consistent timeout value that matches the addon's timeout
         sock.settimeout(180.0)  # Match the addon's timeout
-        
+
         try:
             while True:
                 try:
                     chunk = sock.recv(buffer_size)
                     if not chunk:
                         # If we get an empty chunk, the connection might be closed
-                        if not chunks:  # If we haven't received anything yet, this is an error
+                        if not buffer:  # If we haven't received anything yet, this is an error
                             raise Exception("Connection closed before receiving any data")
                         break
-                    
-                    chunks.append(chunk)
-                    
+
+                    buffer.extend(chunk)
+
                     # Check if we've received a complete JSON object
-                    try:
-                        data = b''.join(chunks)
-                        json.loads(data.decode('utf-8'))
-                        # If we get here, it parsed successfully
-                        logger.info(f"Received complete response ({len(data)} bytes)")
-                        return data
-                    except json.JSONDecodeError:
-                        # Incomplete JSON, continue receiving
-                        continue
+                    # We check the last non-whitespace character for JSON delimiters
+                    if buffer.rstrip()[-1:] in b'}]':
+                        try:
+                            # json.loads() in Python 3.10+ accepts bytearray directly
+                            json.loads(buffer)
+                            # If we get here, it parsed successfully
+                            logger.info(f"Received complete response ({len(buffer)} bytes)")
+                            return bytes(buffer)
+                        except json.JSONDecodeError:
+                            # Incomplete JSON, continue receiving
+                            continue
                 except socket.timeout:
                     # If we hit a timeout during receiving, break the loop and try to use what we have
                     logger.warning("Socket timeout during chunked receive")
@@ -100,13 +104,12 @@ class BlenderConnection:
             
         # If we get here, we either timed out or broke out of the loop
         # Try to use what we have
-        if chunks:
-            data = b''.join(chunks)
-            logger.info(f"Returning data after receive completion ({len(data)} bytes)")
+        if buffer:
+            logger.info(f"Returning data after receive completion ({len(buffer)} bytes)")
             try:
                 # Try to parse what we have
-                json.loads(data.decode('utf-8'))
-                return data
+                json.loads(buffer)
+                return bytes(buffer)
             except json.JSONDecodeError:
                 # If we can't parse it, it's incomplete
                 raise Exception("Incomplete JSON response received")
@@ -214,29 +217,21 @@ mcp = FastMCP(
 
 # Global connection for resources (since resources can't access context)
 _blender_connection = None
-_polyhaven_enabled = False  # Add this global variable
 
 def get_blender_connection():
     """Get or create a persistent Blender connection"""
-    global _blender_connection, _polyhaven_enabled  # Add _polyhaven_enabled to globals
-    
-    # If we have an existing connection, check if it's still valid
+    global _blender_connection
+
+    # BOLT OPTIMIZATION: Removed the redundant 'get_polyhaven_status' ping on every call.
+    # This reduces latency by one full round-trip per tool execution.
+    # Robustness is maintained by checking socket health and relying on send_command's error handling.
     if _blender_connection is not None:
-        try:
-            # First check if PolyHaven is enabled by sending a ping command
-            result = _blender_connection.send_command("get_polyhaven_status")
-            # Store the PolyHaven status globally
-            _polyhaven_enabled = result.get("enabled", False)
-            return _blender_connection
-        except Exception as e:
-            # Connection is dead, close it and create a new one
-            logger.warning(f"Existing connection is no longer valid: {str(e)}")
-            try:
-                _blender_connection.disconnect()
-            except:
-                pass
+        # Check if socket is still open at the OS level
+        if _blender_connection.sock is None or _blender_connection.sock.fileno() == -1:
             _blender_connection = None
-    
+        else:
+            return _blender_connection
+
     # Create a new connection if needed
     if _blender_connection is None:
         host = os.getenv("BLENDER_HOST", DEFAULT_HOST)
@@ -357,8 +352,8 @@ def get_polyhaven_categories(ctx: Context, asset_type: str = "hdris") -> str:
     """
     try:
         blender = get_blender_connection()
-        if not _polyhaven_enabled:
-            return "PolyHaven integration is disabled. Select it in the sidebar in BlenderMCP, then run it again."
+        # BOLT: Let the addon handle the status check or return an error if disabled,
+        # avoiding the extra round-trip ping in get_blender_connection.
         result = blender.send_command("get_polyhaven_categories", {"asset_type": asset_type})
         
         if "error" in result:
