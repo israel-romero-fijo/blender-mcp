@@ -1,0 +1,3 @@
+## 2025-05-14 - Optimized JSON reception over sockets
+**Learning:** Repeatedly calling `json.loads` on an accumulating buffer of chunks leads to O(N²) parsing overhead and frequent UTF-8 decoding failures, especially for large payloads (e.g. 1MB+ screenshots or mesh data). Checking for the terminating delimiter (`}` or `]`) before parsing provides a significant speedup (~9x-30x depending on payload size and chunking). Using `bytearray` instead of `bytes` concatenation or `chunks.join()` also reduces memory pressure.
+**Action:** Use `bytearray` for buffer accumulation and implement a fast delimiter check (`stripped = buffer.rstrip(); if stripped and stripped[-1] in b'}]':`) before attempting `json.loads` in socket-based protocols.
