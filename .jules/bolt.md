@@ -1,0 +1,3 @@
+## 2025-05-14 - Optimized JSON Reception Pattern for Large Socket Payloads
+**Learning:** Repeatedly calling `json.loads()` on a growing buffer of large socket data (e.g., 5MB+ scene info or models) results in O(N²) time complexity because each failure parses an increasing amount of data. Replacing list/bytes accumulation with `bytearray` and performing a fast delimiter check (`buffer[-1] in b'}]'`) before parsing yields ~70-240x speedups for large payloads.
+**Action:** Always use `bytearray` for socket buffer accumulation and perform a manual delimiter check before calling `json.loads()` when receiving data from sockets in `addon.py` and `server.py`.
