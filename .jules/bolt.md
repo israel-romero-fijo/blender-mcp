@@ -1,0 +1,3 @@
+## 2025-05-15 - Quadratic socket buffer accumulation and premature JSON parsing
+**Learning:** Using `chunks.append(chunk)` and `b"".join(chunks)` in a loop for large socket payloads is efficient for memory allocation but can lead to O(N^2) time complexity if combined with repeated `json.loads(data.decode())` on every chunk. `bytearray` is better for O(N) accumulation, and checking the last byte for a delimiter (`buffer[-1] in b'} ] \n \r \t'`) before parsing significantly reduces CPU overhead by skipping guaranteed-to-fail parse attempts.
+**Action:** Always use `bytearray` for buffered socket reception and implement a lightweight delimiter check before calling expensive parsers like `json.loads()`.
