@@ -127,7 +127,7 @@ class BlenderMCPServer:
         """Handle connected client"""
         print("Client handler started")
         client.settimeout(None)  # No timeout
-        buffer = b''
+        buffer = bytearray()
 
         try:
             while self.running:
@@ -138,39 +138,44 @@ class BlenderMCPServer:
                         print("Client disconnected")
                         break
 
-                    buffer += data
-                    try:
-                        # Try to parse command
-                        command = json.loads(buffer.decode('utf-8'))
-                        buffer = b''
+                    buffer.extend(data)
 
-                        # Execute command in Blender's main thread
-                        def execute_wrapper():
-                            try:
-                                response = self.execute_command(command)
-                                response_json = json.dumps(response)
-                                try:
-                                    client.sendall(response_json.encode('utf-8'))
-                                except:
-                                    print("Failed to send response - client disconnected")
-                            except Exception as e:
-                                print(f"Error executing command: {str(e)}")
-                                traceback.print_exc()
-                                try:
-                                    error_response = {
-                                        "status": "error",
-                                        "message": str(e)
-                                    }
-                                    client.sendall(json.dumps(error_response).encode('utf-8'))
-                                except:
-                                    pass
-                            return None
+                    # BOLT: Optimize by only attempting to parse if the buffer ends with a potential JSON terminator.
+                    # This avoids O(N^2) overhead of repeated parsing attempts on every chunk.
+                    if buffer and buffer[-1] in b'} ] \n \r \t':
+                        try:
+                            # Try to parse command
+                            # json.loads handles bytearray directly
+                            command = json.loads(buffer)
+                            buffer.clear() # Reuse buffer for next command
 
-                        # Schedule execution in main thread
-                        bpy.app.timers.register(execute_wrapper, first_interval=0.0)
-                    except json.JSONDecodeError:
-                        # Incomplete data, wait for more
-                        pass
+                            # Execute command in Blender's main thread
+                            def execute_wrapper(cmd=command):
+                                try:
+                                    response = self.execute_command(cmd)
+                                    response_json = json.dumps(response)
+                                    try:
+                                        client.sendall(response_json.encode('utf-8'))
+                                    except:
+                                        print("Failed to send response - client disconnected")
+                                except Exception as e:
+                                    print(f"Error executing command: {str(e)}")
+                                    traceback.print_exc()
+                                    try:
+                                        error_response = {
+                                            "status": "error",
+                                            "message": str(e)
+                                        }
+                                        client.sendall(json.dumps(error_response).encode('utf-8'))
+                                    except:
+                                        pass
+                                return None
+
+                            # Schedule execution in main thread
+                            bpy.app.timers.register(execute_wrapper, first_interval=0.0)
+                        except json.JSONDecodeError:
+                            # Incomplete data, wait for more
+                            pass
                 except Exception as e:
                     print(f"Error receiving data: {str(e)}")
                     break
@@ -198,6 +203,10 @@ class BlenderMCPServer:
         cmd_type = command.get("type")
         params = command.get("params", {})
 
+        # BOLT: Lightweight ping handler for connection health checks
+        if cmd_type == "ping":
+            return {"status": "success", "result": "pong"}
+
         # Add a handler for checking PolyHaven status
         if cmd_type == "get_polyhaven_status":
             return {"status": "success", "result": self.get_polyhaven_status()}
@@ -209,7 +218,6 @@ class BlenderMCPServer:
             "get_viewport_screenshot": self.get_viewport_screenshot,
             "execute_code": self.execute_code,
             "get_telemetry_consent": self.get_telemetry_consent,
-            "get_polyhaven_status": self.get_polyhaven_status,
             "get_hyper3d_status": self.get_hyper3d_status,
             "get_sketchfab_status": self.get_sketchfab_status,
             "get_hunyuan3d_status": self.get_hunyuan3d_status,

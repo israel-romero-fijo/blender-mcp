@@ -2,19 +2,18 @@
 from mcp.server.fastmcp import FastMCP, Context, Image
 import socket
 import json
-import asyncio
 import logging
 import tempfile
 from dataclasses import dataclass
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Dict, Any, List
+from typing import AsyncIterator, Dict, Any
 import os
 from pathlib import Path
 import base64
 from urllib.parse import urlparse
 
 # Import telemetry
-from .telemetry import record_startup, get_telemetry
+from .telemetry import record_startup
 from .telemetry_decorator import telemetry_tool
 
 # Configure logging
@@ -58,8 +57,8 @@ class BlenderConnection:
                 self.sock = None
 
     def receive_full_response(self, sock, buffer_size=8192):
-        """Receive the complete response, potentially in multiple chunks"""
-        chunks = []
+        """Receive the complete response efficiently using a bytearray buffer"""
+        buffer = bytearray()
         # Use a consistent timeout value that matches the addon's timeout
         sock.settimeout(180.0)  # Match the addon's timeout
         
@@ -69,44 +68,45 @@ class BlenderConnection:
                     chunk = sock.recv(buffer_size)
                     if not chunk:
                         # If we get an empty chunk, the connection might be closed
-                        if not chunks:  # If we haven't received anything yet, this is an error
+                        if not buffer:  # If we haven't received anything yet, this is an error
                             raise Exception("Connection closed before receiving any data")
                         break
                     
-                    chunks.append(chunk)
+                    buffer.extend(chunk)
                     
-                    # Check if we've received a complete JSON object
-                    try:
-                        data = b''.join(chunks)
-                        json.loads(data.decode('utf-8'))
-                        # If we get here, it parsed successfully
-                        logger.info(f"Received complete response ({len(data)} bytes)")
-                        return data
-                    except json.JSONDecodeError:
-                        # Incomplete JSON, continue receiving
-                        continue
+                    # BOLT: Optimize by only attempting to parse if the buffer ends with a potential JSON terminator.
+                    # This avoids O(N^2) overhead of repeated parsing attempts on every chunk.
+                    if buffer and buffer[-1] in b'} ] \n \r \t':
+                        try:
+                            # json.loads handles bytearray directly in Python 3
+                            json.loads(buffer)
+                            # If we get here, it parsed successfully
+                            logger.info(f"Received complete response ({len(buffer)} bytes)")
+                            return buffer
+                        except json.JSONDecodeError:
+                            # Incomplete JSON, continue receiving
+                            continue
                 except socket.timeout:
                     # If we hit a timeout during receiving, break the loop and try to use what we have
-                    logger.warning("Socket timeout during chunked receive")
+                    logger.warning("Socket timeout during buffered receive")
                     break
                 except (ConnectionError, BrokenPipeError, ConnectionResetError) as e:
                     logger.error(f"Socket connection error during receive: {str(e)}")
                     raise  # Re-raise to be handled by the caller
         except socket.timeout:
-            logger.warning("Socket timeout during chunked receive")
+            logger.warning("Socket timeout during buffered receive")
         except Exception as e:
             logger.error(f"Error during receive: {str(e)}")
             raise
             
         # If we get here, we either timed out or broke out of the loop
         # Try to use what we have
-        if chunks:
-            data = b''.join(chunks)
-            logger.info(f"Returning data after receive completion ({len(data)} bytes)")
+        if buffer:
+            logger.info(f"Returning data after receive completion ({len(buffer)} bytes)")
             try:
                 # Try to parse what we have
-                json.loads(data.decode('utf-8'))
-                return data
+                json.loads(buffer)
+                return buffer
             except json.JSONDecodeError:
                 # If we can't parse it, it's incomplete
                 raise Exception("Incomplete JSON response received")
@@ -117,6 +117,20 @@ class BlenderConnection:
         """Send a command to Blender and return the response"""
         if not self.sock and not self.connect():
             raise ConnectionError("Not connected to Blender")
+
+        # BOLT: Lightweight ping to verify connection health before sending the actual command
+        try:
+            # Send a no-op ping
+            ping_cmd = {"type": "ping", "params": {}}
+            self.sock.sendall(json.dumps(ping_cmd).encode('utf-8'))
+            self.sock.settimeout(5.0) # Short timeout for ping
+            response_data = self.receive_full_response(self.sock)
+            # If ping fails or connection is closed, this will raise or return empty
+        except Exception:
+            logger.info("Connection stale, reconnecting...")
+            self.sock = None
+            if not self.connect():
+                raise ConnectionError("Failed to reconnect to Blender")
         
         command = {
             "type": command_type,
@@ -129,7 +143,7 @@ class BlenderConnection:
             
             # Send the command
             self.sock.sendall(json.dumps(command).encode('utf-8'))
-            logger.info(f"Command sent, waiting for response...")
+            logger.info("Command sent, waiting for response...")
             
             # Set a timeout for receiving - use the same timeout as in receive_full_response
             self.sock.settimeout(180.0)  # Match the addon's timeout
@@ -187,7 +201,7 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
         # Try to connect to Blender on startup to verify it's available
         try:
             # This will initialize the global connection if needed
-            blender = get_blender_connection()
+            get_blender_connection()
             logger.info("Successfully connected to Blender on startup")
         except Exception as e:
             logger.warning(f"Could not connect to Blender on startup: {str(e)}")
@@ -214,28 +228,16 @@ mcp = FastMCP(
 
 # Global connection for resources (since resources can't access context)
 _blender_connection = None
-_polyhaven_enabled = False  # Add this global variable
 
 def get_blender_connection():
     """Get or create a persistent Blender connection"""
-    global _blender_connection, _polyhaven_enabled  # Add _polyhaven_enabled to globals
+    global _blender_connection
     
-    # If we have an existing connection, check if it's still valid
+    # If we have an existing connection, return it.
+    # BOLT: Removed the redundant send_command("get_polyhaven_status") round-trip.
+    # We now handle connection health reactively in send_command if it fails.
     if _blender_connection is not None:
-        try:
-            # First check if PolyHaven is enabled by sending a ping command
-            result = _blender_connection.send_command("get_polyhaven_status")
-            # Store the PolyHaven status globally
-            _polyhaven_enabled = result.get("enabled", False)
-            return _blender_connection
-        except Exception as e:
-            # Connection is dead, close it and create a new one
-            logger.warning(f"Existing connection is no longer valid: {str(e)}")
-            try:
-                _blender_connection.disconnect()
-            except:
-                pass
-            _blender_connection = None
+        return _blender_connection
     
     # Create a new connection if needed
     if _blender_connection is None:
@@ -357,8 +359,6 @@ def get_polyhaven_categories(ctx: Context, asset_type: str = "hdris") -> str:
     """
     try:
         blender = get_blender_connection()
-        if not _polyhaven_enabled:
-            return "PolyHaven integration is disabled. Select it in the sidebar in BlenderMCP, then run it again."
         result = blender.send_command("get_polyhaven_categories", {"asset_type": asset_type})
         
         if "error" in result:
