@@ -127,7 +127,7 @@ class BlenderMCPServer:
         """Handle connected client"""
         print("Client handler started")
         client.settimeout(None)  # No timeout
-        buffer = b''
+        buffer = bytearray()
 
         try:
             while self.running:
@@ -138,11 +138,16 @@ class BlenderMCPServer:
                         print("Client disconnected")
                         break
 
-                    buffer += data
+                    buffer.extend(data)
                     try:
-                        # Try to parse command
-                        command = json.loads(buffer.decode('utf-8'))
-                        buffer = b''
+                        # Performance optimization: only attempt JSON loads if the buffer ends with a potential delimiter
+                        if buffer and buffer[-1] in b'} ] \n \r \t':
+                            # json.loads handles bytearray directly in Python 3
+                            command = json.loads(buffer)
+                            buffer.clear()
+                        else:
+                            # Incomplete data, skip json.loads and wait for more
+                            continue
 
                         # Execute command in Blender's main thread
                         def execute_wrapper():
