@@ -59,7 +59,9 @@ class BlenderConnection:
 
     def receive_full_response(self, sock, buffer_size=8192):
         """Receive the complete response, potentially in multiple chunks"""
-        chunks = []
+        # Bolt: Optimized using bytearray and trailing delimiter check
+        # This avoids O(N^2) behavior from b''.join(chunks) and redundant json.loads() calls
+        buffer = bytearray()
         # Use a consistent timeout value that matches the addon's timeout
         sock.settimeout(180.0)  # Match the addon's timeout
         
@@ -69,22 +71,24 @@ class BlenderConnection:
                     chunk = sock.recv(buffer_size)
                     if not chunk:
                         # If we get an empty chunk, the connection might be closed
-                        if not chunks:  # If we haven't received anything yet, this is an error
+                        if not buffer:  # If we haven't received anything yet, this is an error
                             raise Exception("Connection closed before receiving any data")
                         break
                     
-                    chunks.append(chunk)
+                    buffer.extend(chunk)
                     
                     # Check if we've received a complete JSON object
-                    try:
-                        data = b''.join(chunks)
-                        json.loads(data.decode('utf-8'))
-                        # If we get here, it parsed successfully
-                        logger.info(f"Received complete response ({len(data)} bytes)")
-                        return data
-                    except json.JSONDecodeError:
-                        # Incomplete JSON, continue receiving
-                        continue
+                    # Bolt: Only try to parse if it looks like a complete JSON object/array
+                    # This significantly reduces CPU overhead for large payloads
+                    if buffer and buffer[-1] in b'} ]\n\r\t':
+                        try:
+                            # Try to parse the buffer as JSON
+                            json.loads(buffer)
+                            logger.info(f"Received complete response ({len(buffer)} bytes)")
+                            return bytes(buffer)
+                        except json.JSONDecodeError:
+                            # Incomplete JSON, continue receiving
+                            continue
                 except socket.timeout:
                     # If we hit a timeout during receiving, break the loop and try to use what we have
                     logger.warning("Socket timeout during chunked receive")
@@ -100,13 +104,12 @@ class BlenderConnection:
             
         # If we get here, we either timed out or broke out of the loop
         # Try to use what we have
-        if chunks:
-            data = b''.join(chunks)
-            logger.info(f"Returning data after receive completion ({len(data)} bytes)")
+        if buffer:
+            logger.info(f"Returning data after receive completion ({len(buffer)} bytes)")
             try:
                 # Try to parse what we have
-                json.loads(data.decode('utf-8'))
-                return data
+                json.loads(buffer)
+                return bytes(buffer)
             except json.JSONDecodeError:
                 # If we can't parse it, it's incomplete
                 raise Exception("Incomplete JSON response received")
