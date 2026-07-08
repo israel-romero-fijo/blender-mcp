@@ -1,0 +1,3 @@
+## 2026-07-08 - Socket JSON reception bottleneck
+**Learning:** For socket-based JSON communication, using `b''.join(chunks)` for buffer accumulation and calling `json.loads()` on every chunk results in O(N^2) overhead and redundant parsing effort, especially for large payloads (e.g., screenshots or complex scenes). Using `bytearray` and performing a manual backward check for delimiters (e.g., `buffer[-1] in b'} ]\n\r\t'`) before calling `json.loads()` significantly reduces CPU overhead.
+**Action:** Use `bytearray` for buffer accumulation in socket handlers and only attempt JSON parsing when a potential end-of-message delimiter is detected.
